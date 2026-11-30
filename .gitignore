@@ -1,0 +1,20 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# JavaScript dependencies and build output
+node_modules/
+dist/
+build/
+dist-ssr/
+
+# Tool output
+*.log
+.pytest_cache/
