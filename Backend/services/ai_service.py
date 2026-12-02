@@ -4,6 +4,7 @@ import re
 import time
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 load_dotenv()
 
@@ -17,11 +18,14 @@ def _get_gemini_client() -> genai.Client:
         api_key = os.getenv("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=30000),
+        )
     return client
 
 # Single place to update the model name when Google deprecates a version
-GEMINI_MODEL = "gemini-3.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 # ---------------------------------------------------------------------------
 # Fallback question bank — keyed by interview type and difficulty.
@@ -363,15 +367,17 @@ _QUESTION_TYPE_TERMS = {
     ),
     "technical": (
         "technical", "code", "coding", "programming", "program", "variable", "loop",
-        "function", "if-else", "conditional", "algorithm", "data structure", "stack",
-        "queue", "hash", "big-o",
-        "complexity", "recursion", "process", "thread", "tcp", "udp", "rest", "api",
+        "function", "if-else", "conditional", "algorithm", "data structure", "data structures",
+        "stack", "queue", "hash", "big-o", "heap", "tree", "graph", "array", "linked list",
+        "complexity", "complexities", "recursion", "process", "thread", "multi-threaded",
+        "multithreaded", "mutex", "lock", "locking", "reader-writer", "semaphore",
+        "tcp", "udp", "http", "https", "rest", "api", "cache", "caching",
         "database", "sql", "index", "deadlock", "operating system", "network",
         "memory", "software", "class", "object", "inheritance", "interface",
         "computer science", "system design", "design pattern", "service",
         "business logic", "testable", "concurrent", "concurrency", "stale data",
         "distributed", "latency", "consistency", "availability", "partition",
-        "storage", "retry", "side effect",
+        "storage", "retry", "side effect", "async", "asynchronous", "query",
     ),
     "behavioral": (
         "behavioral", "behavioural", "team", "conflict", "leadership", "communication",
@@ -391,6 +397,16 @@ _QUESTION_TYPE_TERMS = {
 }
 
 
+_OFF_TOPIC_HR_PATTERNS = (
+    r"\btell me about yourself\b",
+    r"\bgreatest strengths?\b",
+    r"\bgreatest weakness(?:es)?\b",
+    r"\bwhere do you see yourself in (?:five|5) years\b",
+    r"\bwhy do you want this role\b",
+    r"\bconflict with a teammate\b",
+)
+
+
 def _question_matches_interview_type(question: str, interview_type: str) -> bool:
     terms = _QUESTION_TYPE_TERMS.get(_normalize_interview_type(interview_type))
     if terms is None:
@@ -402,15 +418,76 @@ def _question_matches_interview_type(question: str, interview_type: str) -> bool
     )
 
 
+def _validate_generated_questions(
+    questions: list[str],
+    interview_type: str,
+    number_of_questions: int,
+) -> None:
+    """Validate parsed Gemini questions without rejecting valid wording variations."""
+    if len(questions) != number_of_questions:
+        raise ValueError(
+            f"Expected {number_of_questions} questions, got {len(questions)}."
+        )
+
+    for question in questions:
+        if not isinstance(question, str):
+            raise ValueError("Validation failed: question item is not a string.")
+        cleaned = question.strip()
+        if len(cleaned) < 15 or not re.search(r"[A-Za-z]{3,}", cleaned):
+            raise ValueError(
+                f"Validation failed: malformed or empty question ({cleaned!r})."
+            )
+        if re.match(
+            r"^(?:i cannot|i'm sorry|sorry,|as an ai|here are|note:)\b",
+            cleaned.casefold(),
+        ):
+            raise ValueError(
+                f"Validation failed: non-question boilerplate ({cleaned!r})."
+            )
+
+    normalized_type = _normalize_interview_type(interview_type)
+    if normalized_type not in _QUESTION_TYPE_TERMS:
+        return
+
+    matched_count = sum(
+        1
+        for question in questions
+        if _question_matches_interview_type(question, interview_type)
+    )
+
+    if normalized_type != "behavioral":
+        hr_cliche_count = sum(
+            1
+            for question in questions
+            if any(
+                re.search(pattern, question.casefold())
+                for pattern in _OFF_TOPIC_HR_PATTERNS
+            )
+        )
+        if hr_cliche_count > len(questions) // 2 and matched_count == 0:
+            raise ValueError(
+                f"Validation failed: response appears to be HR/behavioral questions instead of {interview_type!r}."
+            )
+
+    if matched_count == 0:
+        raise ValueError(
+            f"Validation failed: none of the {len(questions)} questions appeared relevant to {interview_type!r}."
+        )
+
+
 def generate_questions(interview_type: str, difficulty: str, number_of_questions: int) -> list[str]:
     """
     Generate interview questions.
 
     1. Try Gemini (up to MAX_RETRIES attempts, with back-off).
     2. Parse the response into a clean list[str] — one item per question.
-    3. On any error (including 503 UNAVAILABLE), fall back to curated questions.
-    4. Always returns list[str] so the API route is consistent.
+    3. Validate count, structure, and overall relevance to the interview type.
+    4. On genuine failure after retries, fall back to curated questions.
+    5. Always returns list[str] so the API route is consistent.
     """
+    if number_of_questions <= 0:
+        return []
+
     prompt = f"""You are an expert interviewer. Treat the selected interview type as a strict constraint.
 
 Generate exactly {number_of_questions} interview questions.
@@ -439,32 +516,32 @@ Rules:
                 model=GEMINI_MODEL,
                 contents=prompt
             )
-            raw = response.text.strip()
+            raw = (response.text or "").strip()
+            if not raw:
+                raise ValueError("Gemini returned an empty response.")
             print(f"[ai_service] Gemini raw response (attempt {attempt}):\n{raw}\n")
 
             questions = _parse_gemini_response(raw, number_of_questions)
+            if not questions:
+                raise ValueError("Gemini response could not be parsed into individual questions.")
 
-            if questions:
-                if not all(
-                    _question_matches_interview_type(question, interview_type)
-                    for question in questions
-                ):
-                    raise ValueError(
-                        f"Gemini returned questions unrelated to {interview_type!r}."
-                    )
-                print(f"[ai_service] Parsed {len(questions)} questions from Gemini.")
-                return questions
+            _validate_generated_questions(questions, interview_type, number_of_questions)
+            print(f"[ai_service] Gemini generated {len(questions)} questions successfully.")
+            print("[ai_service] Returning Gemini-generated questions.")
+            return questions
 
-            # Parsing yielded nothing — treat as a soft failure and retry
-            raise ValueError("Gemini response could not be parsed into individual questions.")
-
+        except ValueError as e:
+            print(f"[ai_service] Gemini attempt {attempt}/{MAX_RETRIES} rejected: {e}")
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY)
         except Exception as e:
             print(f"[ai_service] Gemini attempt {attempt}/{MAX_RETRIES} failed: {e}")
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_DELAY)
 
     # All Gemini attempts failed — use type-aware fallback
-    print("[ai_service] All Gemini attempts failed. Returning fallback questions.")
+    print("[ai_service] Gemini generation failed after retries.")
+    print("[ai_service] Using fallback questions.")
     return _get_fallback(interview_type, difficulty, number_of_questions)
 
 

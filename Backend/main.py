@@ -20,7 +20,11 @@ load_dotenv()
 
 
 logger = logging.getLogger(__name__)
-allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "https://ai-interview-prep-omega-gilt.vercel.app",
+]
 for variable in ("FRONTEND_URL", "CORS_ORIGINS"):
     for origin in os.getenv(variable, "").split(","):
         origin = origin.strip().rstrip("/")
